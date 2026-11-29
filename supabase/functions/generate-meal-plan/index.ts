@@ -24,8 +24,9 @@ const mealPlanSchema = {
                 est_calories: { type: 'INTEGER' },
                 est_protein_g: { type: 'NUMBER' },
                 est_sodium_mg: { type: 'NUMBER' },
+                instructions: { type: 'ARRAY', items: { type: 'STRING' } },
               },
-              required: ['meal_type', 'name', 'ingredients', 'est_calories'],
+              required: ['meal_type', 'name', 'ingredients', 'est_calories', 'instructions'],
             },
           },
         },
@@ -83,6 +84,7 @@ const DIETS: Record<string, string[]> = {
   pescatarian: MEAT,
   'dairy-free': DAIRY,
   'dairy free': DAIRY,
+  halal: ['pork', 'bacon', 'ham', 'lard', 'gelatin', 'prosciutto', 'salami', 'pepperoni', 'chorizo', 'wine', 'beer', 'rum', 'alcohol'],
 };
 
 // Keys are stemmed, so "Peanuts", "Eggs", and "Tree nuts" all match
@@ -143,6 +145,23 @@ function findViolations(plan: any, rules: Rule[]) {
   return found;
 }
 
+// Days whose calories are more than 10% off target or whose protein falls short
+function findTargetMisses(plan: any, calTarget: number | null, proteinTarget: number | null) {
+  const misses: string[] = [];
+  for (const d of plan?.days ?? []) {
+    const meals = d.meals ?? [];
+    const cals = meals.reduce((s: number, m: any) => s + (Number(m.est_calories) || 0), 0);
+    const protein = meals.reduce((s: number, m: any) => s + (Number(m.est_protein_g) || 0), 0);
+    if (calTarget && Math.abs(cals - calTarget) > calTarget * 0.1) {
+      misses.push(`Day ${d.day}: ${Math.round(cals)} calories (target ${calTarget})`);
+    }
+    if (proteinTarget && protein < proteinTarget * 0.9) {
+      misses.push(`Day ${d.day}: ${Math.round(protein)} g protein (target ${proteinTarget})`);
+    }
+  }
+  return misses;
+}
+
 // ---------- Targets (Mifflin-St Jeor) ----------
 
 function estimateTargets(profile: any, age: number | null, goalText: string) {
@@ -157,9 +176,9 @@ function estimateTargets(profile: any, age: number | null, goalText: string) {
   const act = (profile.activity_level ?? '').toLowerCase();
   const mult = act.includes('very') ? 1.725
     : act.includes('moder') ? 1.55
-    : act.includes('light') ? 1.375
-    : act.includes('not') ? 1.2
-    : 1.375;
+      : act.includes('light') ? 1.375
+        : act.includes('not') ? 1.2
+          : 1.375;
 
   const goal = goalText.toLowerCase();
   const lose = /loss|lose|cut/.test(goal);
@@ -191,6 +210,7 @@ async function callGemini(prompt: string): Promise<{ ok: true; plan: any } | { o
         generationConfig: {
           responseMimeType: 'application/json',
           responseSchema: mealPlanSchema,
+          maxOutputTokens: 16384,
         },
       }),
     },
@@ -216,7 +236,7 @@ const splitList = (s: string | null | undefined) =>
 
 Deno.serve(async (req) => {
   try {
-    const { days = 1 } = await req.json().catch(() => ({}));
+    const { days = 1, start_date } = await req.json().catch(() => ({}));
     const numDays = Math.min(Math.max(Number(days) || 1, 1), 7);
 
     // This client acts as the signed-in user, so your RLS policies apply
@@ -224,6 +244,12 @@ Deno.serve(async (req) => {
       Deno.env.get('SUPABASE_URL')!,
       Deno.env.get('SUPABASE_ANON_KEY')!,
       { global: { headers: { Authorization: req.headers.get('Authorization') ?? '' } } },
+    );
+
+    // Service role client: only for writing shared recipes, which RLS blocks for users
+    const admin = createClient(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
     );
 
     const { data: { user }, error: authError } = await supabase.auth.getUser();
@@ -290,6 +316,7 @@ HARD CONSTRAINTS (never violate):
 - Dietary restrictions: ${restrictions.length ? restrictions.join(', ') : 'none listed'}. Treat diets strictly: vegan means no meat, poultry, fish, seafood, eggs, dairy, or honey; vegetarian means no meat, poultry, fish, or seafood. Treat any other entry as an ingredient that must never appear.
 
 RULES:
+- Give each meal 3 to 6 short cooking steps in order, one step per item in "instructions".
 - Include breakfast, lunch, dinner, and one snack each day.
 - Each day's est_calories should add up to within 10% of the daily calorie target, and the day should reach the protein target.
 - Do not repeat the same lunch or dinner within the plan. Vary proteins and cuisines.
@@ -299,6 +326,7 @@ RULES:
 
     let plan: any = null;
     let violations: ReturnType<typeof findViolations> = [];
+    let targetMisses: string[] = [];
     let retryNote = '';
 
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -308,21 +336,92 @@ RULES:
       plan = result.plan;
       // Safety net in code: never trust the model alone with allergies or restrictions
       violations = findViolations(plan, rules);
-      if (!violations.length) break;
+      targetMisses = findTargetMisses(plan, calTarget, proteinTarget);
+      if (!violations.length && !targetMisses.length) break;
 
-      console.warn(`Attempt ${attempt} broke constraints`, violations);
-      retryNote = `\n\nYOUR PREVIOUS PLAN BROKE THESE CONSTRAINTS. Replace every one: ${
-        violations.slice(0, 15).map((v) => `"${v.item}" in "${v.meal}" (${v.rule})`).join('; ')
-      }`;
+      console.warn(`Attempt ${attempt} had problems`, { violations, targetMisses });
+      retryNote = '\n\nYOUR PREVIOUS PLAN HAD THESE PROBLEMS. Fix every one:';
+      if (violations.length) {
+        retryNote += ` Constraint violations: ${violations.slice(0, 15).map((v) => `"${v.item}" in "${v.meal}" (${v.rule})`).join('; ')
+          }.`;
+      }
+      if (targetMisses.length) {
+        retryNote += ` Daily totals off target: ${targetMisses.join('; ')}. Adjust portions or swap meals so each day is within 10% of the calorie target and meets the protein target.`;
+      }
     }
 
+    // Allergy or restriction violations block the plan; missed targets only produce warnings
     if (violations.length) {
       return json({ error: 'Plan broke allergies or restrictions', violations }, 422);
     }
 
+    // Dates for each plan day, starting from the Monday the app sent
+    const weekStart = /^\d{4}-\d{2}-\d{2}$/.test(start_date ?? '')
+      ? new Date(`${start_date}T00:00:00Z`)
+      : new Date();
+    const dayDate = (n: number) => {
+      const d = new Date(weekStart);
+      d.setUTCDate(weekStart.getUTCDate() + n - 1);
+      return d.toISOString().slice(0, 10);
+    };
+
+    const { data: savedPlan, error: planErr } = await supabase
+      .from('meal_plans')
+      .insert({
+        user_id: profile.user_id,
+        start_date: dayDate(1),
+        end_date: dayDate(numDays),
+        calorie_target: calTarget,
+        protein_target: proteinTarget,
+      })
+      .select('meal_plan_id')
+      .single();
+    if (planErr || !savedPlan) {
+      console.error('Saving meal plan failed', planErr);
+      return json({ error: 'Could not save plan' }, 500);
+    }
+
+    const allMeals = (plan.days ?? []).flatMap((d: any) =>
+      (d.meals ?? []).map((m: any) => ({ day: d.day, m })),
+    );
+
+    const { data: recipeRows, error: recipeErr } = await admin
+      .from('recipes')
+      .insert(allMeals.map(({ m }: any) => ({
+        name: m.name,
+        instructions: (m.instructions ?? []).join('\n'),
+        ingredients_list: m.ingredients ?? [],
+        est_calories: m.est_calories ?? null,
+        est_protein_g: m.est_protein_g ?? null,
+        est_sodium_mg: m.est_sodium_mg ?? null,
+        servings: 1,
+        source: 'gemini',
+      })))
+      .select('recipe_id');
+    if (recipeErr || !recipeRows) {
+      console.error('Saving recipes failed', recipeErr);
+      return json({ error: 'Could not save plan' }, 500);
+    }
+
+    const { error: mealsErr } = await supabase.from('meals').insert(
+      allMeals.map(({ day, m }: any, i: number) => ({
+        meal_plan_id: savedPlan.meal_plan_id,
+        recipe_id: recipeRows[i].recipe_id,
+        scheduled_date: dayDate(day),
+        meal_type: m.meal_type,
+        servings: 1,
+      })),
+    );
+    if (mealsErr) {
+      console.error('Saving meals failed', mealsErr);
+      return json({ error: 'Could not save plan' }, 500);
+    }
+
     return json({
       plan,
+      meal_plan_id: savedPlan.meal_plan_id,
       targets: { calories: calTarget, protein: proteinTarget, estimated: targetsEstimated },
+      warnings: targetMisses,
     });
   } catch (e) {
     console.error(e);
