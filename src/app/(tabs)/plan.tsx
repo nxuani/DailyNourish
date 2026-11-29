@@ -70,7 +70,6 @@ export default function PlanScreen() {
         body: { days: 7, start_date: startDate },
       });
       if (error) throw error;
-      console.log(JSON.stringify(data, null, 2)); // temporary, for testing
       setPlan((data as { plan: MealPlan }).plan);
     } catch (e: any) {
       const details = await e?.context?.json?.().catch(() => null);
