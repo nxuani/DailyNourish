@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
 import { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import FoodPickerModal from '../components/food-picker-modal';
@@ -50,9 +50,13 @@ export default function EditMealScreen() {
     setFoods((current) => current.filter((f) => f.id !== id));
   };
 
-  const handleSave = () => {
-    saveMeal(dateKey, mealType, foods, notes.trim());
-    router.back();
+  const handleSave = async () => {
+    try {
+      await saveMeal(dateKey, mealType, foods, notes.trim());
+      router.back();
+    } catch (err) {
+      Alert.alert('Could not save', err instanceof Error ? err.message : 'Please try again.');
+    }
   };
 
   return (

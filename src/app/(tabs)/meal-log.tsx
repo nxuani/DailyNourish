@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -12,6 +12,7 @@ import {
     fmt,
     formatDateLong,
     getDayLog,
+    loadDay,
     MEAL_TYPES,
     MealType,
     scaled,
@@ -26,6 +27,10 @@ export default function MealLogScreen() {
   const log = useMealLog();
   const todayKey = toDateKey(new Date());
   const [dateKey, setDateKey] = useState(todayKey);
+
+  useEffect(() => {
+    loadDay(dateKey);
+  }, [dateKey]);
 
   const day = getDayLog(log, dateKey);
   const dayTotals = sumDay(day);

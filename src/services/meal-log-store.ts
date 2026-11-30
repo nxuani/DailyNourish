@@ -1,5 +1,8 @@
 import { useSyncExternalStore } from 'react';
 
+import { supabase } from '../lib/supabase';
+import { clearUserCache, fetchDay, persistMeal } from './meal-log-db';
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -151,22 +154,79 @@ export function getDayLog(log: LogState, dateKey: string): DayLog {
   return log[dateKey] ?? emptyDay();
 }
 
-/**
- * Save the foods and notes for one meal on one day.
- * TODO (teammates): also write this to the food_logs table in Supabase.
- */
-export function saveMeal(dateKey: string, mealType: MealType, foods: Food[], notes: string) {
-  const day = getDayLog(state, dateKey);
-  state = { ...state, [dateKey]: { ...day, [mealType]: { foods, notes } } };
+// ---------------------------------------------------------------------------
+// Per-user safety: wipe the in-memory log whenever the signed-in user changes,
+// then reload the days the screen was showing for the new user.
+// `epoch` makes a slow request from the previous user get ignored.
+// ---------------------------------------------------------------------------
+let epoch = 0;
+const openDates = new Set<string>();
+
+supabase.auth.onAuthStateChange((event, session) => {
+  if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') return;
+  epoch += 1;
+  clearUserCache();
+  state = {};
   emit();
+  if (session) openDates.forEach((d) => loadDay(d));
+});
+
+/** Last database error, so a screen can show a message if it wants to. */
+export let lastSyncError: string | null = null;
+
+/** LOAD one day from Supabase into the store. Call when a day is opened. */
+export async function loadDay(dateKey: string) {
+  openDates.add(dateKey);
+  const myEpoch = epoch;
+  try {
+    const { foods, notes } = await fetchDay(dateKey);
+    if (myEpoch !== epoch) return; // user changed while loading
+    const day = emptyDay();
+    MEAL_TYPES.forEach(({ key }) => {
+      day[key] = { foods: foods[key], notes: notes[key] };
+    });
+    state = { ...state, [dateKey]: day };
+    lastSyncError = null;
+    emit();
+  } catch (e) {
+    lastSyncError = e instanceof Error ? e.message : String(e);
+    console.warn('loadDay failed:', lastSyncError);
+  }
 }
 
 /**
- * Add one food to a meal. The Food Search screen can call this when the user
- * taps "Add to Meal Log".
+ * Save the foods and notes for one meal on one day. This one function covers
+ * adding, editing and deleting foods: whatever list you pass becomes the meal.
+ * The screen updates immediately, then Supabase is written, then the day is
+ * reloaded so new rows get their real database ids.
  */
-export function addFoodToMeal(dateKey: string, mealType: MealType, food: Food) {
+export async function saveMeal(dateKey: string, mealType: MealType, foods: Food[], notes: string) {
+  const before = state;
+  const myEpoch = epoch;
   const day = getDayLog(state, dateKey);
-  const meal = day[mealType];
-  saveMeal(dateKey, mealType, [...meal.foods, food], meal.notes);
+  state = { ...state, [dateKey]: { ...day, [mealType]: { foods, notes } } };
+  emit();
+  try {
+    await persistMeal(dateKey, mealType, foods, notes);
+    await loadDay(dateKey);
+  } catch (e) {
+    if (myEpoch !== epoch) throw e; // user changed; nothing to roll back
+    state = before; // roll back so the screen matches the database
+    lastSyncError = e instanceof Error ? e.message : String(e);
+    emit();
+    console.warn('saveMeal failed:', lastSyncError);
+    throw e;
+  }
+}
+
+/** Delete a single food from a meal. */
+export function deleteFood(dateKey: string, mealType: MealType, foodId: string) {
+  const meal = getDayLog(state, dateKey)[mealType];
+  return saveMeal(dateKey, mealType, meal.foods.filter((f) => f.id !== foodId), meal.notes);
+}
+
+/** Add one food to a meal. */
+export function addFoodToMeal(dateKey: string, mealType: MealType, food: Food) {
+  const meal = getDayLog(state, dateKey)[mealType];
+  return saveMeal(dateKey, mealType, [...meal.foods, food], meal.notes);
 }
